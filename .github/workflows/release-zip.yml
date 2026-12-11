@@ -1,0 +1,63 @@
+name: Release ZIP
+
+# Checks the Lua syntax on every pull request. Publishing a GitHub release
+# (tag like v1.3.0) builds BeastVoice-<version>-addon.zip and attaches it.
+# The ZIP holds code and docs only; recordings stay in the Nexus sound pack.
+
+on:
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check Lua syntax (Lua 5.1, like Ashita's LuaJIT)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq lua5.1
+          for f in *.lua; do luac5.1 -p "$f"; done
+
+      - name: Check the tag matches addon.version
+        if: github.event_name == 'release'
+        run: |
+          tag="${{ github.event.release.tag_name }}"
+          code=$(grep -oP "addon\.version\s*=\s*'\K[^']+" beastvoice.lua)
+          if [ "${tag#v}" != "$code" ]; then
+            echo "Tag $tag does not match addon.version $code"; exit 1
+          fi
+
+      - name: Package addon ZIP
+        run: |
+          if [ "${{ github.event_name }}" = "release" ]; then
+            tag="${{ github.event.release.tag_name }}"; ver="${tag#v}"
+          else
+            ver=dev
+          fi
+          # Same layout as earlier releases: extract into the Ashita folder.
+          mkdir -p stage/addons/beastvoice
+          cp beastvoice.lua bv_ids.lua README.md CHANGELOG.md MAINTENANCE.md COMPLIANCE.md stage/addons/beastvoice/
+          if find stage -type f \( -iname '*.mp3' -o -iname '*.wav' -o -iname '*.ogg' \) | grep -q .; then
+            echo "Audio files must not be in the ZIP"; exit 1
+          fi
+          (cd stage && zip -r -q "../BeastVoice-$ver-addon.zip" addons)
+          unzip -l "BeastVoice-$ver-addon.zip"
+          echo "ZIP=BeastVoice-$ver-addon.zip" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: BeastVoice-addon-zip
+          path: ${{ env.ZIP }}
+
+      - name: Attach ZIP to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "$ZIP" --clobber

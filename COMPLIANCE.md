@@ -1,5 +1,7 @@
 # Publication and verification state
 
+1.3.0 (2026-12-10): runtime logic changed (packet-based recognition, ID table, text size). `bv_ids.lua` holds IDs and name keys derived from LandSandBoat data; it contains no audio. Verified by syntax checks and mocked tests only until the in-client test is done.
+
 Updated 2026-11-01. Maintainer: MoonRise (Eldorin).
 
 GitHub hosts the addon source, author-supplied screenshots, and an installation ZIP. Optional recordings remain separate on Nexus Mods or may be supplied by each player. GitHub packages exclude audio, DAT overlays, personal configuration, runtime signals, recovery backups, and unrelated binaries. Existing attribution is preserved; no new license is granted for third-party material or project code.

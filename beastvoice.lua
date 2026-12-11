@@ -1,6 +1,6 @@
 addon.name      = 'BeastVoice';
 addon.author    = 'MoonRise (Eldorin)';
-addon.version   = '1.2.0';
+addon.version   = '1.3.0';
 addon.desc      = 'Full Active Voice Mod for Beastmen and other Monsters /bv for gui';
 addon.link      = '';
 
@@ -12,7 +12,6 @@ local settings = require('settings');
 
 -- 0. Initialize Random Seed
 math.randomseed(os.time());
-local addon_load_time = os.clock();
 
 -- 1. Setup Advanced Sound Player (MCI)
 ffi.cdef[[
@@ -21,60 +20,15 @@ ffi.cdef[[
 local winmm = ffi.load('winmm');
 
 -- ============================================
--- PARSER ROUTING (Auto / SimpleLog / Traditional)
+-- PARSER SETTING (kept for saved settings only)
 -- ============================================
--- simplelog_mode: 0 = Auto (route each message by its format), 1 = force
--- SimpleLog parsing, 2 = force Traditional/native parsing. Auto keys off the
--- message content, so the parser always matches whichever chat addon actually
--- produced the line. This removes the historical double-fire/silence caused by
--- running a SimpleLog-style chat addon while the parser toggle was left on the
--- other setting (same model as PartyVoice 1.2).
+-- BeastVoice 1.3 reads action packets instead of chat text, so it works the
+-- same in every client language and with any chat log addon. The old parser
+-- choice (0 = Auto, 1 = SimpleLog, 2 = Traditional) is still loaded and saved
+-- so existing settings files keep their shape, but nothing reads it.
 local PARSER_AUTO        = 0;
 local PARSER_SIMPLELOG   = 1;
 local PARSER_TRADITIONAL = 2;
-
--- Content signature: does this message use the SimpleLog bracket / arrow /
--- front-loaded / trailing-(status) format? Native system lines (death, mob
--- damage, "gains the effect of", etc.) never match, so they still flow to the
--- shared/traditional matchers even while a SimpleLog addon is loaded.
-local function message_is_simplelog(text)
-    if not text then return false; end
-    if string.find(text, '^%[%w+%]') then return true; end
-    if string.find(text, '→') or string.find(text, '⇒') or string.find(text, '►')
-       or string.find(text, '➜') or string.find(text, '➔') then return true; end
-    if string.find(text, '^Critical Hit!') or string.find(text, '^Critical hit!')
-       or string.find(text, '^Blocked!') or string.find(text, '^Block!')
-       or string.find(text, '^Parry') or string.find(text, '^Guarded')
-       or string.find(text, '^Evade') or string.find(text, '^Dodge')
-       or string.find(text, '^Counter') then return true; end
-    if string.find(text, '%([%w]+%)%s*$') then return true; end  -- (status) annotation
-    return false;
-end
-
--- Best-effort detection of a SimpleLog-style chat addon (informational only;
--- Auto mode does not depend on it — it is used to warn about forced-mode
--- mismatches in the GUI / /bv mode).
-local function simplelog_addon_detected()
-    local ok, mgr = pcall(function() return AshitaCore:GetAddonManager(); end);
-    if (not ok) or (not mgr) then return false; end
-    local okc, count = pcall(function() return mgr:Count(); end);
-    if okc and type(count) == 'number' then
-        -- Iterate 0..count to cover either 0- or 1-based manager indexing.
-        for i = 0, count do
-            local okn, nm = pcall(function() return mgr:Get(i); end);
-            if okn and type(nm) == 'string' and nm:lower():find('simplelog') then
-                return true;
-            end
-        end
-    end
-    return false;
-end
-
-local parser_mode_label = function(mode)
-    if mode == PARSER_SIMPLELOG then return 'SimpleLog'; end
-    if mode == PARSER_TRADITIONAL then return 'Traditional'; end
-    return 'Auto';
-end
 
 -- Coerce any stored parser value into the 0/1/2 enum. Legacy 1.1.x booleans
 -- migrate: true (SimpleLog forced) -> 1, false (Traditional forced) -> 0 Auto,
@@ -108,6 +62,70 @@ local function signal_duck(duration)
     end);
 end
 
+-- The sounds folder, found through addon.path so it works wherever the addon
+-- lives (addons\beastvoice\, addons\ashita\beastvoice\ or a renamed folder).
+-- Falls back to the standard location if addon.path holds no recordings.
+local SOUND_PROBES = {
+    'Orc\\orc_aggro1', 'Goblin\\goblin_aggro1', 'Quadav\\quadav_aggro1', 'Yagudo\\yagudo_aggro1',
+    'Tonberry\\tonberry_aggro1', 'Shadowlord\\shadow_aggro1', 'Monster\\monster_bloodsaber',
+};
+local sounds_dir_cache = nil;
+local function bv_sounds_dir()
+    if sounds_dir_cache ~= nil then return sounds_dir_cache; end
+    local standard = AshitaCore:GetInstallPath() .. 'addons\\beastvoice\\sounds\\';
+    if addon ~= nil and type(addon.path) == 'string' and addon.path ~= '' then
+        -- Accept either the folder or the script's own path.
+        local base = addon.path:gsub('/', '\\'):gsub('[^\\]+%.lua$', ''):gsub('\\+$', '');
+        local candidate = (base .. '\\sounds\\'):gsub('\\+', '\\');
+        for _, stem in ipairs(SOUND_PROBES) do
+            for _, ext in ipairs({ '.wav', '.mp3' }) do
+                local f = io.open(candidate .. stem .. ext, 'rb');
+                if f then
+                    f:close();
+                    sounds_dir_cache = candidate;
+                    return candidate;
+                end
+            end
+        end
+    end
+    -- Not cached, so recordings installed later are still found.
+    return standard;
+end
+
+-- Monster ID -> race and monster skill ID -> name key (bv_ids.lua, generated
+-- by tools/gen_bv_ids.py). IDs are the same in every client language, so this
+-- is how creatures and moves are recognized on a Japanese client.
+local bv_ids = { mob_ranges = {}, skills = {} };
+do
+    local ok, ids = pcall(require, 'bv_ids');
+    if ok and type(ids) == 'table' then
+        bv_ids.mob_ranges = ids.mob_ranges or {};
+        bv_ids.skills = ids.skills or {};
+    else
+        print(chat.header('BeastVoice'):append(chat.error('bv_ids.lua not found; only English monster names will be recognized.')));
+    end
+end
+
+-- Race for a monster server ID, by binary search over the sorted ranges.
+local function race_by_id(id)
+    local ranges = bv_ids.mob_ranges;
+    local lo, hi = 1, #ranges;
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2);
+        local r = ranges[mid];
+        if id < r[1] then hi = mid - 1;
+        elseif id > r[2] then lo = mid + 1;
+        else return r[3]; end
+    end
+    return nil;
+end
+
+-- Lowercase letters and digits only: the form skill names take in bv_ids.lua.
+local function name_key(name)
+    if type(name) ~= 'string' then return nil; end
+    return (name:lower():gsub('[^%w]', ''));
+end
+
 -- Duck durations for beastman sounds
 local DUCK_AGGRO = 2.0;   -- Aggro sounds
 local DUCK_COMBAT = 1.5;  -- Attack, ouch
@@ -126,7 +144,7 @@ end
 
 local default_settings = T{
     enabled = true,
-    -- Parser: 0=Auto (per-message), 1=SimpleLog only, 2=Traditional only
+    -- Old chat parser choice (0=Auto, 1=SimpleLog, 2=Traditional). Unused since 1.3.0; kept so settings files load.
     simplelog_mode = 0,
     volume = 500,
     monster_tp_enabled = true,
@@ -143,7 +161,16 @@ local default_settings = T{
         death  = 4,
         skills = 3,  -- High (60%). Keep at High/Medium during boss fights to avoid TP-chain audio spam.
     },
+    -- Window text size in percent. General page or /bv textsize.
+    ui_scale = 100,
 };
+
+local UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_STEP = 80, 200, 10;
+local function clamp_ui_scale(v)
+    v = tonumber(v);
+    if not v or v ~= v then return 100; end
+    return math.floor(math.max(UI_SCALE_MIN, math.min(UI_SCALE_MAX, v)) + 0.5);
+end
 
 -- Load settings (returns live settings object)
 local bt_settings = settings.load(default_settings);
@@ -168,10 +195,8 @@ end
 
 -- Migrate legacy boolean simplelog_mode (1.1.x) -> 0/1/2 parser enum
 bt_settings.simplelog_mode = normalize_parser_setting(bt_settings.simplelog_mode);
+bt_settings.ui_scale = clamp_ui_scale(bt_settings.ui_scale);
 
--- Cache whether a SimpleLog-style chat addon is loaded (used for forced-mode
--- mismatch warnings only; Auto routing does not depend on it).
-local sl_addon_loaded = simplelog_addon_detected();
 
 -- 2. GUI Configuration
 local beast_config = {
@@ -219,6 +244,7 @@ settings.register('settings', 'beastvoice_settings_update', function(new_setting
 
     -- Normalize any legacy/stray parser value (older booleans, out-of-range)
     bt_settings.simplelog_mode = normalize_parser_setting(bt_settings.simplelog_mode);
+    bt_settings.ui_scale = clamp_ui_scale(bt_settings.ui_scale);
 
     -- Ensure combat_rates exists on freshly loaded settings
     if (not bt_settings.combat_rates) then
@@ -261,6 +287,15 @@ local function save_settings()
     print(chat.header('BeastVoice'):append(chat.message('Settings saved!')));
 end
 
+-- Set the window text size (percent), clamp it, and save it for this
+-- character right away, like ZoneMusic does.
+local function set_ui_scale(percent)
+    local v = clamp_ui_scale(percent);
+    bt_settings.ui_scale = v;
+    pcall(settings.save);
+    return v;
+end
+
 -- === VOICE MODE: category gate ===
 -- 0=Silent, 1=Ambient(death only), 2=Combat(death+aggro+skills), 3=Full(everything)
 local BV_AMBIENT  = { death=true };
@@ -292,9 +327,8 @@ local RAPID_FIRE_THRESHOLD = 0.35;  -- 350ms minimum between same sound type
 local last_aggro_by_race = {};
 local AGGRO_RACE_COOLDOWN = 3.0;  -- seconds before same race can fire an aggro bark again
 
--- Monster ability spam blocker (prevents SimpleLog double-trigger)
--- SimpleLog shows same TP move twice: [Enemy] Ability (readies), then [Enemy] Ability (uses)
--- Format: [enemy_name .. "_" .. ability_name] = last_time
+-- Monster ability spam blocker: one line per monster and move within a few
+-- seconds. Format: [actor_id .. "_" .. skill key] = last_time
 local monster_ability_blocker = {};
 
 -- Global TP/skill category cooldown. Prevents audio soup during boss TP chains where
@@ -304,9 +338,6 @@ local monster_ability_blocker = {};
 local last_skill_sound_time = 0;
 local SKILL_GLOBAL_COOLDOWN = 2.5;  -- seconds between ANY two TP/skill sounds
 
--- Message deduplication (catches chatlog sending same message twice)
-local last_message = "";
-local last_message_time = 0;
 
 local function get_combat_rate(category)
     local preset = beast_config.voice_preset[1];
@@ -421,6 +452,25 @@ local function get_beastman_race(name)
             return bm.race;
         end
     end
+    return nil;
+end
+
+-- Entity index for a server ID. Monsters and NPCs keep their index in the low
+-- 12 bits of the ID; the entity list confirms it. nil when not in range.
+local function index_of(id)
+    if not id or id <= 0 then return nil; end
+    local entity = AshitaCore:GetMemoryManager():GetEntity();
+    local index = bit.band(id, 0x0FFF);
+    if index > 0 and entity:GetServerId(index) == id then return index; end
+    return nil;
+end
+
+-- Race of the actor or target in a packet: by ID, then by English name.
+local function race_of(id)
+    local race = race_by_id(id or 0);
+    if race then return race; end
+    local index = index_of(id);
+    if index then return get_beastman_race(AshitaCore:GetMemoryManager():GetEntity():GetName(index)); end
     return nil;
 end
 
@@ -730,9 +780,9 @@ end
 -- nil when no supported container exists on disk.
 local function bv_probe(folder, name)
     local stem = bv_stem(name);
-    local root = AshitaCore:GetInstallPath();
+    local root = bv_sounds_dir();
     for _, ext in ipairs(SOUND_EXTS) do
-        local path = string.format('%saddons\\beastvoice\\sounds\\%s\\%s%s', root, folder, stem, ext);
+        local path = string.format('%s%s\\%s%s', root, folder, stem, ext);
         local f = io.open(path, "r");
         if f then
             io.close(f);
@@ -953,7 +1003,7 @@ local function play_sound_unmanaged(filename, debug_mode, duck_duration, actor_r
     if (filename == nil) then return; end
     if not IsVoiceRaceAllowed(filename, actor_race) then return false; end
     if (not bt_settings.enabled) then return; end
-    local path = string.format('%saddons\\beastvoice\\sounds\\%s', AshitaCore:GetInstallPath(), filename);
+    local path = bv_sounds_dir() .. filename;
 
     -- Check if file exists BEFORE attempting to play
     local f = io.open(path, "r");
@@ -988,7 +1038,15 @@ local function play_sound_unmanaged(filename, debug_mode, duck_duration, actor_r
     local volume_cmd = string.format('setaudio %s volume to %d', alias, volume);
     winmm.mciSendStringA(volume_cmd, nil, 0, nil);
 
-    winmm.mciSendStringA("play " .. alias, nil, 0, nil);
+    -- A clip that does not start must not duck ZoneMusic.
+    local play_result = winmm.mciSendStringA("play " .. alias, nil, 0, nil);
+    if play_result ~= 0 then
+        winmm.mciSendStringA("close " .. alias, nil, 0, nil);
+        if (debug_mode) then
+            print(chat.header('BeastVoice'):append(chat.error('MCI play failed: ' .. tostring(play_result) .. ' ' .. path)));
+        end
+        return;
+    end
 
     -- Signal ZoneMusic to duck with appropriate duration
     signal_duck(duck_duration or DUCK_COMBAT);
@@ -1095,7 +1153,7 @@ local function StartTonberryExclusive(filename, debug_mode)
     if IsTonberryExclusiveActive() then return false; end
     if not bv_category_allowed('skills') then return false; end
     if not ashita.tasks or type(ashita.tasks.once) ~= 'function' then return false; end
-    local path = string.format('%saddons\\beastvoice\\sounds\\%s', AshitaCore:GetInstallPath(), filename);
+    local path = bv_sounds_dir() .. filename;
     local file = io.open(path, 'rb');
     if not file then return false; end
     file:close();
@@ -1126,7 +1184,7 @@ end
 
 local function StartShadowVoice(request)
     if not bv_race_allowed('Shadow Lord') then return false; end
-    local path = string.format('%saddons\\beastvoice\\sounds\\%s', AshitaCore:GetInstallPath(), request.filename);
+    local path = bv_sounds_dir() .. request.filename;
     local file = io.open(path, 'rb');
     if not file then
         if request.debug_mode then
@@ -1284,6 +1342,17 @@ end
 -- 6. GUI Rendering
 local bv_gui_page = { 0 };  -- 0=General, 1=Voice setup, 2=Rates, 3=Audition
 
+-- Text size. S is the saved setting (1.0 = 100%); every pixel size in the
+-- window goes through px() so buttons and panels grow with the text.
+local S = 1.0;
+local function px(n) return n * S; end
+
+-- ImGui scales text per window, and child panels are windows of their own,
+-- so this runs on the main window and again inside every child.
+local function scale_fonts()
+    if imgui.SetWindowFontScale ~= nil then pcall(imgui.SetWindowFontScale, S); end
+end
+
 local function bv_select_preset(index)
     beast_config.voice_preset[1] = index;
     bt_settings.voice_preset = index;
@@ -1305,7 +1374,7 @@ end
 local function bv_rate_row(label, category)
     local config_ref = beast_config.combat_rates[category];
     local opts = { 'Off - 0%', 'Low - 10%', 'Medium - 30%', 'High - 60%', 'Max - 100%' };
-    imgui.SetNextItemWidth(150);
+    imgui.SetNextItemWidth(px(150));
     if (imgui.BeginCombo('##bvr_' .. label, opts[config_ref[1] + 1])) then
         for i = 0, 4 do
             if (imgui.Selectable(opts[i+1], i == config_ref[1])) then
@@ -1354,15 +1423,17 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
         { ImGuiCol_SliderGrabActive, {0.98, 0.79, 0.48, 1.0} },
     };
     for _, color in ipairs(colors) do imgui.PushStyleColor(color[1], color[2]); end
-    imgui.PushStyleVar(ImGuiStyleVar_WindowPadding, {16, 14});
-    imgui.PushStyleVar(ImGuiStyleVar_WindowRounding, 7);
-    imgui.PushStyleVar(ImGuiStyleVar_ChildRounding, 5);
-    imgui.PushStyleVar(ImGuiStyleVar_FrameRounding, 4);
-    imgui.PushStyleVar(ImGuiStyleVar_FramePadding, {9, 6});
-    imgui.PushStyleVar(ImGuiStyleVar_ItemSpacing, {10, 9});
-    imgui.SetNextWindowSizeConstraints({620, 460}, {1200, 1000});
-    imgui.SetNextWindowSize({700, 560}, ImGuiCond_FirstUseEver);
+    S = (bt_settings.ui_scale or 100) / 100;
+    imgui.PushStyleVar(ImGuiStyleVar_WindowPadding, {px(16), px(14)});
+    imgui.PushStyleVar(ImGuiStyleVar_WindowRounding, px(7));
+    imgui.PushStyleVar(ImGuiStyleVar_ChildRounding, px(5));
+    imgui.PushStyleVar(ImGuiStyleVar_FrameRounding, px(4));
+    imgui.PushStyleVar(ImGuiStyleVar_FramePadding, {px(9), px(6)});
+    imgui.PushStyleVar(ImGuiStyleVar_ItemSpacing, {px(10), px(9)});
+    imgui.SetNextWindowSizeConstraints({px(620), px(460)}, {px(1200), px(1000)});
+    imgui.SetNextWindowSize({px(700), px(560)}, ImGuiCond_FirstUseEver);
     if imgui.Begin('BeastVoice', beast_config.is_open, 0) then
+        scale_fonts();
         imgui.TextColored({0.94, 0.73, 0.43, 1.0}, 'BEASTVOICE');
         imgui.SameLine();
         imgui.Text('Voice control');
@@ -1370,9 +1441,10 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
         imgui.Separator();
 
         local available_w, available_h = imgui.GetContentRegionAvail();
-        local body_h = math.max(160, available_h - 76);
-        local nav_w = 156;
+        local body_h = math.max(px(160), available_h - px(76));
+        local nav_w = px(156);
         imgui.BeginChild('##bv_navigation', {nav_w, body_h}, ImGuiChildFlags_Borders);
+        scale_fonts();
         local status_color = beast_config.enabled[1] and {0.40, 0.82, 0.63, 1.0} or {0.88, 0.52, 0.43, 1.0};
         imgui.TextColored(status_color, beast_config.enabled[1] and 'ACTIVE' or 'PAUSED');
         bv_help(mode_names[beast_config.voice_mode[1] + 1] .. '\n' .. preset_names[beast_config.voice_preset[1] + 1]);
@@ -1383,7 +1455,7 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
                 imgui.PushStyleColor(ImGuiCol_Button, {0.38, 0.29, 0.18, 1.0});
                 imgui.PushStyleColor(ImGuiCol_Text, {1.0, 0.82, 0.55, 1.0});
             end
-            if imgui.Button(label, {-1, 34}) then bv_gui_page[1] = i - 1; end
+            if imgui.Button(label, {-1, px(34)}) then bv_gui_page[1] = i - 1; end
             if active then imgui.PopStyleColor(2); end
         end
         imgui.Spacing(); imgui.Separator();
@@ -1392,6 +1464,7 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
         imgui.SameLine();
 
         imgui.BeginChild('##bv_content', {0, body_h}, ImGuiChildFlags_Borders);
+        scale_fonts();
         local content_w = imgui.GetContentRegionAvail();
         imgui.PushItemWidth(-1);
         if bv_gui_page[1] == 0 then
@@ -1400,23 +1473,18 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
             imgui.SetNextItemWidth(-1);
             if imgui.SliderInt('##bvvol', beast_config.volume, 0, 100) then bt_settings.volume = beast_config.volume[1] * 10; end
             bv_help('Adjust voice volume independently of your rate settings.');
-            bv_section('Chat recognition');
-            imgui.SetNextItemWidth(-1);
-            if imgui.BeginCombo('##bvparser', parser_mode_label(beast_config.simplelog_mode[1] or PARSER_AUTO)) then
-                for _, option in ipairs({ {'Auto (per-message)', PARSER_AUTO}, {'SimpleLog', PARSER_SIMPLELOG}, {'Traditional', PARSER_TRADITIONAL} }) do
-                    if imgui.Selectable(option[1], beast_config.simplelog_mode[1] == option[2]) then
-                        beast_config.simplelog_mode[1] = option[2]; bt_settings.simplelog_mode = option[2];
-                    end
-                end
-                imgui.EndCombo();
-            end
-            bv_help('Auto recognizes each chat line by its format. Use a forced parser only when needed.');
-            local parser_now = beast_config.simplelog_mode[1] or PARSER_AUTO;
-            if parser_now == PARSER_SIMPLELOG and not sl_addon_loaded then
-                bv_help('SimpleLog is selected, but a matching chat addon was not detected.');
-            elseif parser_now == PARSER_TRADITIONAL and sl_addon_loaded then
-                bv_help('Traditional is selected while a SimpleLog-style addon is loaded.');
-            end
+            -- Text size: scales the whole window. Saved for this character as
+            -- soon as it changes; also /bv textsize.
+            bv_section('Text size');
+            local pct = bt_settings.ui_scale or 100;
+            if imgui.Button('-##bv_text_smaller', {px(40), px(30)}) then set_ui_scale(pct - UI_SCALE_STEP); end
+            imgui.SameLine();
+            imgui.Text(string.format('%d%%', pct));
+            imgui.SameLine();
+            if imgui.Button('+##bv_text_larger', {px(40), px(30)}) then set_ui_scale(pct + UI_SCALE_STEP); end
+            bv_help(string.format('%d%% to %d%%. Saved for this character. Also /bv textsize.', UI_SCALE_MIN, UI_SCALE_MAX));
+            bv_section('Recognition');
+            bv_help('BeastVoice reads combat packets, so it works with any chat log addon and in any client language.');
             bv_section('Monster announcements');
             if imgui.Checkbox('Monster TP Moves', beast_config.monster_tp_enabled) then bt_settings.monster_tp_enabled = beast_config.monster_tp_enabled[1]; end
             bv_help('Enable the separate monster move announcements. Their existing cooldown rules still apply.');
@@ -1440,10 +1508,10 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
             end
             if beast_config.voice_preset[1] == BV_CUSTOM_PRESET then
                 bv_help('Custom uses only your category dropdowns. No preset multiplier is applied.');
-                if imgui.Button('Edit Custom Rates', {-1, 32}) then bv_gui_page[1] = 2; end
+                if imgui.Button('Edit Custom Rates', {-1, px(32)}) then bv_gui_page[1] = 2; end
             else
                 bv_help('This preset uses its own fixed rates. Your saved custom values do not change them.');
-                if imgui.Button('View Preset Rates', {-1, 32}) then bv_gui_page[1] = 2; end
+                if imgui.Button('View Preset Rates', {-1, px(32)}) then bv_gui_page[1] = 2; end
             end
         elseif bv_gui_page[1] == 2 then
             local custom = beast_config.voice_preset[1] == BV_CUSTOM_PRESET;
@@ -1456,11 +1524,11 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
                 bv_help('Fixed preset values. Custom dropdowns are inactive until you select Custom.');
                 imgui.Spacing();
                 for _, category in ipairs(categories) do
-                    imgui.Text(category[1]); imgui.SameLine(160);
+                    imgui.Text(category[1]); imgui.SameLine(px(160));
                     imgui.TextColored({0.94, 0.73, 0.43, 1.0}, string.format('%d%%', get_combat_rate(category[2])));
                 end
                 imgui.Spacing();
-                if imgui.Button('Use Custom Rates', {-1, 32}) then bv_select_preset(BV_CUSTOM_PRESET); end
+                if imgui.Button('Use Custom Rates', {-1, px(32)}) then bv_select_preset(BV_CUSTOM_PRESET); end
             end
         elseif bv_gui_page[1] == 3 then
             bv_section('Audition recordings');
@@ -1475,10 +1543,10 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
             local current = race_list[beast_config.race_index[1] + 1];
             local data = beast_data[current];
             bv_section(current .. ' - Combat');
-            local button_w = math.max(100, (content_w - 10) / 2);
+            local button_w = math.max(px(100), (content_w - px(10)) / 2);
             for i, category in ipairs({ {'Aggro','aggro'}, {'Attack','attack'}, {'Ouch','ouch'}, {'Death','death'} }) do
                 if data and data[category[2]] then
-                    if imgui.Button(category[1], {button_w, 32}) then play_sound(get_next_sound(current, category[2]), true); end
+                    if imgui.Button(category[1], {button_w, px(32)}) then play_sound(get_next_sound(current, category[2]), true); end
                     if i % 2 == 1 then imgui.SameLine(); end
                 end
             end
@@ -1488,7 +1556,7 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
                 for key in pairs(data.skills) do table.insert(keys, key); end
                 table.sort(keys);
                 for _, key in ipairs(keys) do
-                    if imgui.Button(key .. '##bvsk', {-1, 30}) then
+                    if imgui.Button(key .. '##bvsk', {-1, px(30)}) then
                         local resolved = resolve_skill_sound(data.skills[key], current, key);
                         if resolved then play_sound(resolved, true); end
                     end
@@ -1497,12 +1565,12 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
         elseif bv_gui_page[1] == 4 then
             bv_section('Creature voices');
             bv_help("Choose which groups can speak. OFF applies to every voice category and stops that group's current or waiting lines.");
-            local button_w = math.max(100, (content_w - 10) / 2);
-            if imgui.Button('All On', {button_w, 30}) then
+            local button_w = math.max(px(100), (content_w - px(10)) / 2);
+            if imgui.Button('All On', {button_w, px(30)}) then
                 for _, race in ipairs(voice_race_names) do SetVoiceRaceEnabled(race, true); end
             end
             imgui.SameLine();
-            if imgui.Button('All Off', {button_w, 30}) then
+            if imgui.Button('All Off', {button_w, px(30)}) then
                 for _, race in ipairs(voice_race_names) do SetVoiceRaceEnabled(race, false); end
             end
             imgui.Spacing();
@@ -1525,9 +1593,9 @@ ashita.events.register('d3d_present', 'beastvoice_gui', function ()
         imgui.PopItemWidth();
         imgui.EndChild();
         imgui.Spacing();
-        if imgui.Button('Save Settings', {156, 32}) then save_settings(); end
+        if imgui.Button('Save Settings', {px(156), px(32)}) then save_settings(); end
         imgui.SameLine();
-        if imgui.Button('Close', {90, 32}) then beast_config.is_open[1] = false; end
+        if imgui.Button('Close', {px(90), px(32)}) then beast_config.is_open[1] = false; end
         bv_help('Changes apply immediately. Save keeps them for your next session.');
     end
     imgui.End();
@@ -1566,19 +1634,28 @@ ashita.events.register('command', 'beast_command', function (e)
         return;
     end
 
-    -- /bv mode → cycle Auto → SimpleLog → Traditional
+    -- /bv mode: kept so old macros still work. There is no parser to pick.
     if (sub == 'mode') then
-        beast_config.simplelog_mode[1] = ((beast_config.simplelog_mode[1] or PARSER_AUTO) + 1) % 3;
-        bt_settings.simplelog_mode = beast_config.simplelog_mode[1];
-        sl_addon_loaded = simplelog_addon_detected();
-        local det_txt = '';
-        if (beast_config.simplelog_mode[1] ~= PARSER_AUTO) then
-            local mismatched = (beast_config.simplelog_mode[1] == PARSER_SIMPLELOG and not sl_addon_loaded)
-                            or (beast_config.simplelog_mode[1] == PARSER_TRADITIONAL and sl_addon_loaded);
-            if mismatched then det_txt = ' (WARNING: mismatches loaded chat log)'; end
+        print(chat.header('BeastVoice'):append(chat.message('BeastVoice reads combat packets now, so there is no chat parser to choose.')));
+        return;
+    end
+
+    -- /bv textsize [80-200 | + | - | reset]
+    if (sub == 'textsize') then
+        local cur = bt_settings.ui_scale or 100;
+        local want = args[3];
+        if want == '+' or want == 'up' then
+            cur = cur + UI_SCALE_STEP;
+        elseif want == '-' or want == 'down' then
+            cur = cur - UI_SCALE_STEP;
+        elseif want == 'reset' then
+            cur = 100;
+        elseif tonumber(want) ~= nil then
+            cur = tonumber(want);
         end
-        print(chat.header('BeastVoice'):append(chat.message('Parser → ' .. parser_mode_label(beast_config.simplelog_mode[1]) .. det_txt)));
-        pcall(save_settings);
+        local v = set_ui_scale(cur);
+        print(chat.header('BeastVoice'):append(chat.message(string.format(
+            'Window text size: %d%% (allowed %d-%d)', v, UI_SCALE_MIN, UI_SCALE_MAX))));
         return;
     end
 
@@ -1606,13 +1683,12 @@ ashita.events.register('command', 'beast_command', function (e)
     -- /bv info → current state
     if (sub == 'info') then
         local enabled_str = bt_settings.enabled and 'Enabled' or 'Disabled';
-        local mode_str    = parser_mode_label(beast_config.simplelog_mode[1] or PARSER_AUTO);
         local vol_str     = tostring(beast_config.volume[1]) .. '%';
         local engaged_count = 0;
         for _ in pairs(engaged_mobs) do engaged_count = engaged_count + 1; end
         print(chat.header('BeastVoice'):append(chat.message(
-            string.format('[ %s | Parser: %s | Vol: %s | Engaged mobs: %d ]',
-                enabled_str, mode_str, vol_str, engaged_count))));
+            string.format('[ %s | Vol: %s | Engaged mobs: %d | ID table: %d ranges ]',
+                enabled_str, vol_str, engaged_count, #bv_ids.mob_ranges))));
         return;
     end
 
@@ -1621,7 +1697,7 @@ ashita.events.register('command', 'beast_command', function (e)
     print(chat.header('BeastVoice'):append(chat.message('  /bv             → Toggle settings menu')));
     print(chat.header('BeastVoice'):append(chat.message('  /bv enable      → Enable addon')));
     print(chat.header('BeastVoice'):append(chat.message('  /bv disable     → Disable addon')));
-    print(chat.header('BeastVoice'):append(chat.message('  /bv mode        → Cycle Auto / SimpleLog / Traditional parser')));
+    print(chat.header('BeastVoice'):append(chat.message('  /bv textsize n  → Window text size 80-200 (+, -, reset)')));
     print(chat.header('BeastVoice'):append(chat.message('  /bv volume [n]  → Set volume 0-100')));
     print(chat.header('BeastVoice'):append(chat.message('  /bv info        → Show current state')));
     print(chat.header('BeastVoice'):append(chat.message('  /bv aggro       → Toggle aggro debug mode')));
@@ -1771,7 +1847,8 @@ ashita.events.register('d3d_present', 'beastvoice_aggro_scan', function()
                     if (is_our_fight) then
                         if (not engaged_mobs[i]) then
                             local mob_name = entity:GetName(i);
-                            local race = get_beastman_race(mob_name);
+                            -- ID first (any client language), English name as a fallback.
+                            local race = race_by_id(entity:GetServerId(i) or 0) or get_beastman_race(mob_name);
 
                             if (race) then
                                 -- NEW AGGRO! Store the race for filtering
@@ -1799,7 +1876,7 @@ ashita.events.register('d3d_present', 'beastvoice_aggro_scan', function()
                     end
                 end
             -- FIX IS HERE: Check for Status 2 (Dead).
-            -- If dead, do NOT clear from engaged_mobs yet, so text_in can catch the death message.
+            -- If dead, do NOT clear from engaged_mobs yet, so the defeat packet still counts as our fight.
             elseif (status == 2) then
                 -- Mob is dead (corpse visible), keep in list for now.
                 -- Do nothing.
@@ -1823,890 +1900,315 @@ ashita.events.register('d3d_present', 'beastvoice_aggro_scan', function()
 end);
 
 -- ============================================
--- SIMPLELOG COMPATIBILITY FUNCTIONS
+-- 9. ACTION PACKETS
 -- ============================================
+-- Everything below reads packet data: action packet 0x028 for TP moves,
+-- spells, attacks and damage, and battle message 0x029 for defeats. IDs and
+-- message numbers are the same in every client language, so a Japanese
+-- client hears the same lines as an English one. English names are only
+-- used to find recordings: skills through bv_ids.lua, spells through the
+-- resource manager's English name (language id 2).
 
--- Extract enemy name from SimpleLog message
-local function sl_extract_enemy_name(text)
-    local name = text:match("^%[([^%]]+)%]");  -- [The Orc], [Antican], etc.
-    if name then return name; end
-    return nil;
-end
+-- Action packet categories and message numbers used here.
+local CAT_MELEE        = 1;
+local CAT_SKILL_START  = 7;   -- "<monster> readies <skill>"
+local CAT_MAGIC_START  = 8;   -- "<monster> starts casting <spell>"
+local CAT_MOBSKILL_END = 11;  -- monster skill finished
+local START_MARK       = 0x6163;  -- low 16 bits of the start param ("ca"); interrupts differ
+local MSG_HITS         = { [1]=true, [67]=true };  -- hit, critical hit
+-- Every "<target> takes <n> points of damage" style message: hits, spells,
+-- weapon skills, abilities, ranged attacks, additional effects.
+local MSG_DAMAGE = {
+    [1]=true, [2]=true, [67]=true, [77]=true, [110]=true, [157]=true, [163]=true, [185]=true,
+    [197]=true, [229]=true, [252]=true, [264]=true, [317]=true, [352]=true, [353]=true,
+    [576]=true, [577]=true,
+};
+local MSG_DEFEATS      = 6;   -- 0x029: "<actor> defeats <target>."
+local MSG_FALLS        = 20;  -- 0x029: "<target> falls to the ground."
 
--- Normalize a SimpleLog action/ability string: chat-log addons differ on whether
--- they keep the leading verb ("readies Bomb Toss" vs "Bomb Toss", "uses X" vs
--- "X"). The skill tables are keyed by the bare ability name, so strip any
--- leading readies/uses/casts verb before lookups.
-local function sl_strip_leading_verb(action)
-    if (not action) then return nil; end
-    action = action:gsub("^%s*[Rr]eadies%s+", "");
-    action = action:gsub("^%s*[Uu]ses%s+", "");
-    action = action:gsub("^%s*[Cc]asts%s+", "");
-    return action;
-end
-
--- Check if extracted name contains a beast race
-local function sl_get_beast_race(name)
-    if not name then return nil; end
-
-    -- CRITICAL: Handle possessive names like "Goblin's Spider"
-    -- The actual race is AFTER the apostrophe-s, not before!
-    -- "Goblin's Spider" = Spider (owned by Goblin)
-    -- "Orc's Wyvern" = Wyvern (owned by Orc)
-    local possessive_race = name:match("'s%s+(.+)");
-    if possessive_race then
-        -- Use what comes AFTER the 's (the actual creature type)
-        name = possessive_race;
+-- Race skill tables keyed by name key, built once: race -> key -> original name.
+local skill_keys = {};
+for race, data in pairs(beast_data) do
+    skill_keys[race] = {};
+    for name in pairs(data.skills or {}) do
+        skill_keys[race][name_key(name)] = name;
     end
+end
 
-    -- Check each race in beast_data
-    -- Try to find the LONGEST match first (more specific = better)
-    local best_match = nil;
-    local best_match_data = nil;
-    local best_match_length = 0;
-
-    for race_name, data in pairs(beast_data) do
-        if string.find(name, race_name) then
-            -- Found a match - but is it longer/more specific than previous?
-            if #race_name > best_match_length then
-                best_match = race_name;
-                best_match_data = data;
-                best_match_length = #race_name;
-            end
+-- Read 0x028 into { actor, category, param, targets = { { id, actions = { { param, message } } } } }.
+-- Bit layout as in Ashita's own action packet parsers (tTimers actionpacket.lua).
+local function parse_action(data)
+    local offset = 40;
+    local function bits(n)
+        local v = ashita.bits.unpack_be(data, 0, offset, n);
+        offset = offset + n;
+        return v;
+    end
+    local packet = { targets = {} };
+    packet.actor = bits(32);
+    local target_count = bits(6);
+    offset = offset + 4;
+    packet.category = bits(4);
+    packet.param = bits(17);
+    offset = offset + 15 + 32;  -- rest of param, recast
+    for t = 1, target_count do
+        local target = { id = bits(32), actions = {} };
+        local action_count = bits(4);
+        for a = 1, action_count do
+            offset = offset + 5 + 12 + 7 + 3;  -- reaction, animation, effect, knockback
+            local action = { param = bits(17), message = bits(10) };
+            offset = offset + 31;  -- flags
+            if bits(1) == 1 then offset = offset + 10 + 17 + 10; end  -- additional effect
+            if bits(1) == 1 then offset = offset + 10 + 14 + 10; end  -- spikes
+            target.actions[a] = action;
         end
+        packet.targets[t] = target;
     end
-
-    if not best_match then
-        local race = get_beastman_race(name);
-        if race then return race, beast_data[race]; end
-    end
-    return best_match, best_match_data;
+    return packet;
 end
 
--- Extract action/ability from SimpleLog message
-local function sl_extract_beast_action(text)
-    -- Remove the actor name part (with brackets)
-    local without_actor = text:gsub("^%[[^%]]+%]%s*", "");
-
-    -- Remove damage numbers if present
-    without_actor = without_actor:gsub("^%d+%s+", "");
-
-    -- Extract action - try multiple methods
-    local action;
-
-    -- Method 1: Stop at any arrow-like character
-    for _, delimiter in ipairs({"→", "⇒", "►", "➜", "➔", "%-%->"}) do
-        local pos = without_actor:find(delimiter, 1, true);
-        if pos then
-            action = without_actor:sub(1, pos - 1);
-            action = action:gsub("%s+$", "");  -- Trim
-            return action;
-        end
-    end
-
-    -- Method 2: Look for MULTIPLE SPACES
-    action = without_actor:match("^(.-)%s%s+");
-    if action and action ~= "" then
-        return action;
-    end
-
-    -- Method 3: Stop before capital letter ONLY if it looks like a player name
-    -- Common ability words that should NOT be stripped
-    local ability_words = {
-        "Rush", "Slash", "Strike", "Attack", "Punch", "Kick", "Toss", "Dance",
-        "Cloud", "Wave", "Ball", "Shot", "Fin", "Armor", "Thrust", "Song",
-        "Howl", "Dunk", "Slam", "Charge", "Spin", "Shield", "Trap", "Veil",
-        "Requiem", "Threnody", "Elegy", "Paeon", "Ballad", "Minuet", "Madrigal",
-        "II", "III", "IV", "V"
-    };
-
-    local words = {};
-    for word in without_actor:gmatch("%S+") do
-        table.insert(words, word);
-    end
-
-    if #words > 1 then
-        local last_word = words[#words];
-        -- Only strip if it starts with capital AND is NOT a common ability word
-        if last_word:match("^[A-Z]") then
-            local is_ability_word = false;
-            for _, aw in ipairs(ability_words) do
-                if last_word == aw then
-                    is_ability_word = true;
-                    break;
+-- Server IDs of the party (0-5) and their pets: the old "party member or
+-- their pet" name checks, by ID.
+local function party_ids()
+    local ids = {};
+    local mm = AshitaCore:GetMemoryManager();
+    local party, entity = mm:GetParty(), mm:GetEntity();
+    for i = 0, 5 do
+        if party:GetMemberIsActive(i) == 1 then
+            local sid = party:GetMemberServerId(i);
+            if sid and sid > 0 then ids[sid] = true; end
+            local index = party:GetMemberTargetIndex(i);
+            if index and index > 0 then
+                local pet = entity:GetPetTargetIndex(index);
+                if pet and pet > 0 then
+                    local pet_id = entity:GetServerId(pet);
+                    if pet_id and pet_id > 0 then ids[pet_id] = true; end
                 end
             end
-            if not is_ability_word then
-                table.remove(words, #words);
-                action = table.concat(words, " ");
-                return action;
-            end
         end
     end
-
-    -- Method 4: Take everything
-    action = without_actor:gsub("%s+$", "");
-    return action;
+    return ids;
 end
 
--- Main SimpleLog parser for beast actions
-local function parse_simplelog_beast(message)
-    if not message or message == "" then return nil; end
+local function player_engaged()
+    local player = GetPlayerEntity();
+    return player ~= nil and player.Status == 1;
+end
 
-    -- Check for bracket format (SimpleLog marker)
-    if not message:match("^%[") then
-        return nil;  -- Not SimpleLog format
+-- "This fight is ours": a party member is targeted, the actor is one of
+-- the monsters the aggro scan is tracking, or the player is fighting.
+local function our_fight(packet, party)
+    for _, target in ipairs(packet.targets) do
+        if party[target.id] then return true; end
     end
-
-    -- Extract enemy name
-    local enemy_name = sl_extract_enemy_name(message);
-    if not enemy_name then return nil; end
-
-    -- Check if it's a beast race
-    local race_name, race_data = sl_get_beast_race(enemy_name);
-    if not race_name then return nil; end  -- Not a tracked beast
-
-    -- Extract action (normalized: leading readies/uses/casts verb stripped so
-    -- "[Enemy] readies Battle Dance → X" matches the 'Battle Dance' skill key)
-    local action = sl_strip_leading_verb(sl_extract_beast_action(message));
-    if not action or action == "" then return nil; end
-
-    -- Check for damage number (indicates player hitting enemy)
-    local has_damage = message:match("%]%s+%d+%s+");
-
-    return {
-        enemy_name = enemy_name,
-        race_name = race_name,
-        race_data = race_data,
-        action = action,
-        has_damage = has_damage,
-        raw = message
-    };
+    local index = index_of(packet.actor);
+    if index and engaged_mobs[index] then return true; end
+    if player_engaged() then return true; end
+    return next(engaged_mobs) ~= nil;
 end
 
--- Completed TP messages must not replay vocals started by their readies line.
-local function IsCompletedTPMessage(text)
-    local lower = text:lower();
-    return lower:match('^%[[^%]]+%]%s*uses%s+') ~= nil
-        or lower:match('^.-%s+uses%s+') ~= nil;
+local function debug_line(text)
+    if DEBUG_AGGRO then print(chat.header('BeastVoice'):append(chat.message(text))); end
 end
 
--- Tonberry TP vocals use first-wins exclusivity, independent of TP rate rolls.
-local function HandleTonberryTP(text)
-    local parsed = parse_simplelog_beast(text);
-    local enemy, action;
-    if parsed and parsed.race_name == 'Tonberry' then
-        if IsCompletedTPMessage(text) then return true; end
-        enemy, action = parsed.enemy_name, parsed.action;
-    else
-        enemy, action = text:match('^(.-)%s+readies%s+(.+)$');
-        if not enemy or get_beastman_race(enemy) ~= 'Tonberry' then return false; end
-    end
-    action = action:gsub('%s+on%s+.+$', ''):gsub(',.*$', ''):gsub('[%.!]+$', ''):gsub('%s+$', '');
-    local entry = beast_data.Tonberry.skills[action];
+-- Race TP move ("readies"). Returns true when the move was handled.
+local function HandleRaceSkill(packet, race, key)
+    local name = skill_keys[race] and skill_keys[race][key];
+    if not name then return false; end
+    local entry = lookup_beast_skill(race, name);
     if not entry then return false; end
-    if not bv_race_allowed('Tonberry') or not beast_config.tonberry_tp_enabled[1] then return true; end
-    if not bt_settings.enabled or not bv_category_allowed('skills') then return true; end
-    local key = enemy:lower():gsub('[^%w]', '') .. '_' .. action:lower():gsub('[^%w]', '');
+    local spam_key = tostring(packet.actor) .. '_' .. key;
     local now = os.clock();
-    if now - (monster_ability_blocker[key] or -math.huge) < 3 then return true; end
-    local resolved = resolve_skill_sound(entry, 'Tonberry', action);
-    if resolved and play_sound(resolved, false, DUCK_SKILL) then monster_ability_blocker[key] = now; end
+    if (now - (monster_ability_blocker[spam_key] or -math.huge)) < 3.0 then return true; end
+    monster_ability_blocker[spam_key] = now;
+    if should_play_combat('skills', race) then
+        local resolved = resolve_skill_sound(entry, race, name);
+        if resolved then play_sound(resolved, false, DUCK_SKILL); end
+    end
     return true;
 end
 
--- Implosion can complete without a readies line. Match its text before parser
--- routing so message color and forced parser mode cannot hide a use event.
-local last_implosion_use_time = -math.huge;
-local function HandleShadowLordImplosion(text)
-    local lower = text:lower();
-    local action = lower:match('^the shadow lord%s+(.+)$')
-                or lower:match('^shadow lord%s+(.+)$')
-                or lower:match('^%[the shadow lord%]%s+(.+)$')
-                or lower:match('^%[shadow lord%]%s+(.+)$');
-    if not action then return false; end
-    local verb, ability = action:match('^(%a+)%s+(.+)$');
-    if verb ~= 'uses' and verb ~= 'readies' then
-        -- Some bracket logs omit the verb on completed actions.
-        if lower:sub(1, 1) ~= '[' then return false; end
-        ability = action;
-        verb = 'uses';
-    end
-    if ability ~= 'implosion' and not ability:match('^implosion[%s%.!]') then
-        return false;
-    end
-    -- Suppress preparation here; only the completed use advances the cycle.
-    if verb == 'readies' then return true; end
-    if not bv_race_allowed('Shadow Lord') then return true; end
+-- Tonberry TP vocals use first-wins exclusivity, independent of TP rate rolls.
+local function HandleTonberryTP(packet, key)
+    local name = skill_keys.Tonberry[key];
+    if not name then return false; end
+    if not bv_race_allowed('Tonberry') or not beast_config.tonberry_tp_enabled[1] then return true; end
     if not bt_settings.enabled or not bv_category_allowed('skills') then return true; end
+    local spam_key = tostring(packet.actor) .. '_' .. key;
     local now = os.clock();
-    -- Match the existing short chat-echo window, without the TP rate/cooldown.
-    if now - last_implosion_use_time < 0.5 then return true; end
+    if now - (monster_ability_blocker[spam_key] or -math.huge) < 3 then return true; end
+    local resolved = resolve_skill_sound(beast_data.Tonberry.skills[name], 'Tonberry', name);
+    if resolved and play_sound(resolved, false, DUCK_SKILL) then monster_ability_blocker[spam_key] = now; end
+    return true;
+end
+
+-- Any other monster's TP move: Monster\monster_<name>[N] recordings.
+local function HandleMonsterTP(packet, key, actor_race, party)
+    if bt_settings.monster_tp_enabled == false then return; end
+    if beast_config.voice_mode[1] == 0 or beast_config.voice_preset[1] == 0 then return; end
+    if not bv_race_allowed('Monster') or not bv_race_allowed(actor_race) then return; end
+    if actor_race == 'Tonberry' and not beast_config.tonberry_tp_enabled[1] then return; end
+    if not our_fight(packet, party) then return; end
+    local resolved = resolve_monster_variant(key);
+    if not resolved then return; end
+    local spam_key = tostring(packet.actor) .. '_' .. key;
+    local now = os.clock();
+    if (now - (monster_ability_blocker[spam_key] or -math.huge)) < 3.0 then return; end
+    if (now - last_skill_sound_time) < SKILL_GLOBAL_COOLDOWN then return; end
+    monster_ability_blocker[spam_key] = now;
+    last_skill_sound_time = now;
+    play_sound(resolved, false, DUCK_SKILL, actor_race);
+end
+
+-- Category 7: a monster readies a TP move.
+local function HandleSkillStart(packet, party)
+    if bit.band(packet.param, 0xFFFF) ~= START_MARK then return; end  -- interrupted
+    if party[packet.actor] then return; end  -- party weapon skills and pet moves
+    local action = packet.targets[1] and packet.targets[1].actions[1];
+    if not action then return; end
+    local key = bv_ids.skills[action.param];
+    local race = race_of(packet.actor);
+    debug_line(string.format('READIES actor=%d race=%s skill=%d (%s)',
+        packet.actor, tostring(race), action.param, tostring(key)));
+    if not key then return; end
+    -- Implosion speaks on completion only (category 11).
+    if race == 'Shadow Lord' and key == 'implosion' then return; end
+    if race == 'Tonberry' and HandleTonberryTP(packet, key) then return; end
+    if race and our_fight(packet, party) and HandleRaceSkill(packet, race, key) then return; end
+    HandleMonsterTP(packet, key, race, party);
+end
+
+-- Category 11: Shadow Lord's Implosion can finish without a readies line,
+-- so its numbered recordings advance on the finished move.
+local last_implosion_use_time = -math.huge;
+local function HandleSkillFinish(packet)
+    if bv_ids.skills[packet.param] ~= 'implosion' then return; end
+    if race_of(packet.actor) ~= 'Shadow Lord' then return; end
+    if not bv_race_allowed('Shadow Lord') then return; end
+    if not bt_settings.enabled or not bv_category_allowed('skills') then return; end
+    local now = os.clock();
+    if now - last_implosion_use_time < 0.5 then return; end
     local resolved = resolve_skill_sound(beast_data['Shadow Lord'].skills.Implosion, 'Shadow Lord', 'Implosion');
     if resolved then
         last_implosion_use_time = now;
         play_sound(resolved, false, DUCK_SKILL);
     end
-    return true;
 end
 
--- 9. The Main Text Listener
-ashita.events.register('text_in', 'text_in_beast', function (e)
-    -- Skip chatlog backlog replay on addon load
-    if (os.clock() - addon_load_time) < 3.0 then return false; end
-    if aggro_transition.phase ~= 'active' then return false; end
-    if IsTonberryExclusiveActive() then return false; end
+-- English spell name (resource language id 2), or nil if it is not plain ASCII.
+local function spell_name_en(id)
+    local ok, name = pcall(function()
+        local spell = AshitaCore:GetResourceManager():GetSpellById(id);
+        return spell and spell.Name[2];
+    end);
+    if ok and type(name) == 'string' and name ~= '' and not name:find('[^\32-\126]') then return name; end
+    return nil;
+end
 
-    local text = e.message;
-    local clean_text = string.gsub(text, '[\x1F\x1E].', '');  -- Strip color codes
-    clean_text = string.gsub(clean_text, '%s+$', '');  -- Trim trailing whitespace/newlines
-
-    -- Skip our own addon messages (prevents self-triggering on debug output)
-    if string.find(clean_text, "%[BeastVoice%]") then
-        return false;
-    end
-
-    -- === DUPLICATE MESSAGE FILTER (catches chatlog duplicates) ===
-    -- FFXI commonly sends identical messages 150-300ms apart
+-- Category 8: a beastman starts casting a song or spell.
+local function HandleMagicStart(packet, party)
+    if bit.band(packet.param, 0xFFFF) ~= START_MARK then return; end  -- interrupted
+    if party[packet.actor] then return; end
+    local action = packet.targets[1] and packet.targets[1].actions[1];
+    if not action then return; end
+    local race = race_of(packet.actor);
+    if not race then return; end
+    local name = spell_name_en(action.param);
+    debug_line(string.format('CASTS actor=%d race=%s spell=%d (%s)', packet.actor, race, action.param, tostring(name)));
+    if not name or not our_fight(packet, party) then return; end
+    local entry = lookup_beast_skill(race, name);
+    if not entry then return; end
+    -- 8 s: spells have cast times, so one cast never speaks twice.
+    local spam_key = tostring(packet.actor) .. '_spell_' .. tostring(action.param);
     local now = os.clock();
-    if (last_message == clean_text and (now - last_message_time) < 0.5) then
-        return false;  -- Exact duplicate within 500ms, ignore
+    if (now - (monster_ability_blocker[spam_key] or -math.huge)) < 8.0 then return; end
+    if should_play_combat('skills', race) then
+        monster_ability_blocker[spam_key] = now;
+        local resolved = resolve_skill_sound(entry, race, name);
+        if resolved then play_sound(resolved, false, DUCK_SKILL); end
     end
-    last_message = clean_text;
-    last_message_time = now;
+end
 
-    -- Implosion is the intentional completion-only exception.
-    if HandleShadowLordImplosion(clean_text) then return false; end
-    if IsCompletedTPMessage(clean_text) then return false; end
-    if HandleTonberryTP(clean_text) then return false; end
+-- Attack (a beastman hits the party) and ouch (the party damages a beastman).
+-- One line per packet at most, like one chat line before.
+local function HandleCombat(packet, party)
+    local actor_race = (not party[packet.actor]) and race_of(packet.actor) or nil;
+    for _, target in ipairs(packet.targets) do
+        for _, action in ipairs(target.actions) do
+            if actor_race and packet.category == CAT_MELEE and MSG_HITS[action.message]
+               and party[target.id] and is_engaged_with_race(actor_race) then
+                if should_play_combat('attack', actor_race) then
+                    play_sound(get_next_sound(actor_race, 'attack'), false, DUCK_COMBAT);
+                end
+                return;
+            end
+            if party[packet.actor] and MSG_DAMAGE[action.message] then
+                local target_race = race_of(target.id);
+                if target_race and is_engaged_with_race(target_race) then
+                    if should_play_combat('ouch', target_race) then
+                        play_sound(get_next_sound(target_race, 'ouch'), false, DUCK_COMBAT);
+                    end
+                    return;
+                end
+            end
+        end
+    end
+end
 
-    -- Parser routing: forced mode wins; Auto picks per-message by format so the
-    -- parser always matches the chat addon that actually produced the line.
-    -- (Auto eliminates double-fire/silence when a SimpleLog-style addon is
-    -- loaded while the parser toggle was left on the other setting.)
-    local parser_mode = beast_config.simplelog_mode[1] or PARSER_AUTO;
-    local use_simplelog;
-    if (parser_mode == PARSER_SIMPLELOG) then
-        use_simplelog = true;
-    elseif (parser_mode == PARSER_TRADITIONAL) then
-        use_simplelog = false;
+-- 0x029 defeats: same rules as the old chat check. A party member or pet,
+-- the player fighting, a fight with that race, or a killer who is not a
+-- beastman makes it our kill. "Falls to the ground" needs a fight with that race.
+local function HandleDefeat(e)
+    local killer  = struct.unpack('L', e.data, 0x04 + 0x01);
+    local target  = struct.unpack('L', e.data, 0x08 + 0x01);
+    local message = struct.unpack('H', e.data, 0x18 + 0x01);
+    if message ~= MSG_DEFEATS and message ~= MSG_FALLS then return; end
+    local race = race_of(target);
+    debug_line(string.format('DEFEAT msg=%d killer=%d target=%d race=%s', message, killer, target, tostring(race)));
+    if not race then return; end
+    local valid;
+    if message == MSG_DEFEATS and killer ~= target then
+        valid = party_ids()[killer] or player_engaged() or is_engaged_with_race(race)
+             or race_of(killer) == nil;
     else
-        use_simplelog = message_is_simplelog(clean_text);
+        valid = is_engaged_with_race(race);
     end
-
-    -- Get Party Manager
-    local party = AshitaCore:GetMemoryManager():GetParty();
-
-    -- === SIMPLELOG FORMAT DETECTION (forced SimpleLog, or Auto + bracket line) ===
-    if use_simplelog then
-    -- Try SimpleLog arrow format first: [Enemy] Action → Target
-    local parsed = parse_simplelog_beast(clean_text);
-
-    -- DEBUG: Show what SimpleLOG parsed
-    if (DEBUG_AGGRO and clean_text:match("^%[")) then
-        if parsed then
-            print(chat.header('BeastVoice'):append(chat.message('SIMPLELOG PARSED: enemy="' .. tostring(parsed.enemy_name) .. '" race="' .. tostring(parsed.race_name) .. '" action="' .. tostring(parsed.action) .. '"')));
-        else
-            print(chat.header('BeastVoice'):append(chat.warning('SIMPLELOG: No parse result for bracket message')));
-        end
+    if valid and should_play_combat('death', race) then
+        play_sound(get_next_sound(race, 'death'), false, DUCK_DEATH);
     end
-
-    if parsed then
-        -- Check if this is a TP move (skill)
-        local skill_file = lookup_beast_skill(parsed.race_name, parsed.action);
-
-        -- DEBUG: Log all skill lookups when debug mode is on
-        if (DEBUG_AGGRO and parsed.action) then
-            local found = skill_file and "FOUND" or "NOT FOUND";
-            print(chat.header('BeastVoice'):append(chat.message('SKILL LOOKUP: "' .. parsed.action .. '" -> ' .. found)));
-            if skill_file then
-                print(chat.header('BeastVoice'):append(chat.message('  File: ' .. skill_file)));
-            else
-                -- Show what skills ARE available for this race
-                local available = {};
-                if parsed.race_data.skills then
-                    for k, v in pairs(parsed.race_data.skills) do
-                        table.insert(available, '"' .. k .. '"');
-                    end
-                end
-                print(chat.header('BeastVoice'):append(chat.warning('  Available: ' .. table.concat(available, ", "))));
-            end
-        end
-
-        if skill_file then
-            -- Spam blocker: SimpleLog + traditional both fire for same TP move
-            -- Use cleaned names so both paths produce the same key
-            local clean_enemy = string.lower(parsed.enemy_name):gsub("[^%w]", "");
-            local clean_action = string.lower(parsed.action):gsub("[^%w]", "");
-            local spam_key = clean_enemy .. "_" .. clean_action;
-            local now = os.clock();
-
-            if (now - (monster_ability_blocker[spam_key] or 0)) < 3.0 then
-                return false;  -- Block duplicate
-            end
-
-            monster_ability_blocker[spam_key] = now;
-
-            -- Play the specific skill sound (with rate check)
-            if (should_play_combat('skills', parsed.race_name)) then
-                local resolved = resolve_skill_sound(skill_file, parsed.race_name, parsed.action);
-                if resolved then
-                    play_sound(resolved, false, DUCK_SKILL);
-                end
-            end
-            return false;
-        end
-
-        -- Check if action is "Attack" or looks like a regular attack
-        local action_lower = string.lower(parsed.action);
-        if action_lower == "attack" or action_lower == "hit" or action_lower == "kick" or action_lower == "punch" then
-            if parsed.has_damage then
-                -- Has damage number = player hitting enemy = enemy ouch
-                if should_play_combat('ouch', parsed.race_name) then
-                    play_sound(get_next_sound(parsed.race_name, 'ouch'), false, DUCK_COMBAT);
-                end
-            else
-                -- No damage = enemy attacking = enemy attack
-                if should_play_combat('attack', parsed.race_name) then
-                    play_sound(get_next_sound(parsed.race_name, 'attack'), false, DUCK_COMBAT);
-                end
-            end
-            return false;
-        end
-    end
-
-    -- Also check if player is hitting an enemy (bracket has player name, target has enemy)
-    -- Format: [PlayerName] 155 Attack → The Orc
-    if clean_text:match("^%[%w+%]") and clean_text:match("%d+") then
-        -- Extract target part (after arrow)
-        local target = clean_text:match("→%s*(.+)") or clean_text:match("⇒%s*(.+)") or clean_text:match("►%s*(.+)");
-        if target then
-            -- Check if target contains a beast race
-            local race_name, race_data = sl_get_beast_race(target);
-            if race_name and should_play_combat('ouch', race_name) then
-                play_sound(get_next_sound(race_name, 'ouch'), false, DUCK_COMBAT);
-                return false;
-            end
-        end
-    end
-
-    -- Check for death messages in SimpleLog format
-    -- Format: [PlayerName] defeats [The Orc] or similar
-    if clean_text:match("defeats") or clean_text:match("falls to the ground") then
-        -- Extract what was defeated
-        local defeated = clean_text:match("defeats%s+%[?([^%]]+)%]?") or clean_text:match("([^%s]+)%s+falls to the ground");
-        if defeated then
-            local race_name, race_data = sl_get_beast_race(defeated);
-            if race_name then
-                -- Verify it was a party member who killed it
-                local party_killed = false;
-                if party then
-                    for i = 0, 5 do
-                        local member_name = party:GetMemberName(i);
-                        if member_name and member_name ~= "" and string.find(clean_text, member_name, 1, true) then
-                            party_killed = true;
-                            break;
-                        end
-                    end
-                end
-                if party_killed then
-                    play_sound(get_next_sound(race_name, 'death'), false, DUCK_DEATH);
-                    return false;
-                end
-            end
-        end
-    end
-
-    end -- if use_simplelog (SimpleLog beast detection)
-
-    -- Helper: Check if any party member name is in the message
-    local function is_party_involved()
-        if not party then return false; end
-        for i = 0, 5 do
-            local member_name = party:GetMemberName(i);
-            if member_name and member_name ~= "" then
-                if string.find(clean_text, member_name, 1, true) then
-                    return true;
-                end
-            end
-        end
-        return false;
-    end
-
-    -- GENERIC MONSTER TP MOVE DETECTION
-    -- Handles BOTH SimpleLog format ([Enemy] Ability) and Traditional format (Enemy readies Ability)
-    -- Only play if party member is involved (being targeted or nearby combat).
-    -- Honors the master gates: these do NOT flow through should_play_combat(),
-    -- so without this check Voice Mode 'Silent' and Preset 'Muted' would still
-    -- let generic monster TPs through. Rate (skills) is intentionally NOT
-    -- applied — this path is opt-in via the 'Monster TP Moves' toggle and is
-    -- meant to announce every telegraphed monster move within cooldown limits.
-    if (bt_settings.monster_tp_enabled ~= false)
-       and (beast_config.voice_mode[1] ~= 0)
-       and (beast_config.voice_preset[1] ~= 0) and bv_race_allowed('Monster') then
-        local ability_name = nil;
-        local enemy_name = nil;  -- MOVED OUTSIDE - must be in scope for spam key!
-
-        -- Try SimpleLog format first: [Enemy] Ability → Target
-        if use_simplelog and clean_text:match("^%[") then
-            enemy_name = clean_text:match("^%[([^%]]+)%]");  -- Extract enemy name
-            if enemy_name then
-                local without_actor = clean_text:gsub("^%[" .. enemy_name:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1") .. "%]%s*", "");
-                without_actor = without_actor:gsub("^%d+%s+", "");  -- Remove damage
-
-                -- Extract action (stop at arrow or multiple spaces)
-                for _, delimiter in ipairs({"→", "⇒", "►", "➜", "➔", "%-%->"}) do
-                    local pos = without_actor:find(delimiter, 1, true);
-                    if pos then
-                        ability_name = without_actor:sub(1, pos - 1):gsub("%s+$", "");
-                        break;
-                    end
-                end
-
-                if not ability_name or ability_name == "" then
-                    ability_name = without_actor:match("^(.-)%s%s+") or without_actor:gsub("%s+$", "");
-                end
-            end
-        end
-
-        -- Fall back to traditional format: "Enemy readies Ability"
-        -- Only runs when SimpleLog Mode is OFF
-        if not use_simplelog and not ability_name then
-            local readies_start = string.find(clean_text, " readies ");
-            if (readies_start) then
-                ability_name = string.match(clean_text, "readies (.-)%.")
-                                  or string.match(clean_text, "readies (.-)$");
-
-                if (ability_name) then
-                    local on_start = string.find(ability_name, " on ");
-                    if (on_start) then ability_name = string.sub(ability_name, 1, on_start - 1); end
-
-                    local comma_start = string.find(ability_name, ",");
-                    if (comma_start) then ability_name = string.sub(ability_name, 1, comma_start - 1); end
-
-                    ability_name = string.match(ability_name, "^%s*(.-)%s*$");
-
-                    -- Extract enemy name from traditional format for spam key
-                    if not enemy_name then
-                        enemy_name = string.sub(clean_text, 1, readies_start - 1);
-                        enemy_name = string.match(enemy_name, "^%s*(.-)%s*$");
-                    end
-                end
-            end
-        end
-
-        -- Normalize: strip a leading readies/uses/casts verb that some chat-log
-        -- addons keep in the arrow text (both formats may carry it).
-        if ability_name then
-            ability_name = sl_strip_leading_verb(ability_name);
-        end
-
-        -- If we got an ability name from either format, try to play it
-        local actor_race = get_beastman_race(enemy_name);
-        if ability_name and ability_name ~= '' and bv_race_allowed(actor_race)
-           and (actor_race ~= 'Tonberry' or beast_config.tonberry_tp_enabled[1]) then
-            -- Check if a party member is being targeted by "on PlayerName"
-            local party_targeted = is_party_involved();
-
-            -- Also check if PLAYER is in combat (Status 1 = fighting)
-            local player_ent = GetPlayerEntity();
-            local player_in_combat = (player_ent and player_ent.Status == 1);
-
-            -- Also check if we're engaged with ANY beastman (means we're in combat)
-            local we_are_in_combat = false;
-            for _, _ in pairs(engaged_mobs) do
-                we_are_in_combat = true;
-                break;
-            end
-
-            if (party_targeted or player_in_combat or we_are_in_combat) then
-                local clean_ability = string.lower(ability_name);
-                clean_ability = string.gsub(clean_ability, "%s+", "");
-                clean_ability = string.gsub(clean_ability, "[^%w]", "");
-
-                -- Resolve to rotating variant: monster_<ability>1.wav, monster_<ability>2.wav, ...
-                -- Falls back to legacy single-file monster_<ability>.wav if no variants exist.
-                local resolved_filename = resolve_monster_variant(clean_ability);
-
-                if (resolved_filename) then
-                    -- Spam blocker: SimpleLog + traditional both fire for same TP move.
-                    -- Use cleaned enemy+ability key. Both paths now produce matching keys.
-                    local clean_enemy = enemy_name and string.lower(enemy_name):gsub("[^%w]", "") or "unknown";
-                    local spam_key = clean_enemy .. "_" .. clean_ability;
-                    local now = os.clock();
-
-                    if (now - (monster_ability_blocker[spam_key] or 0)) < 3.0 then
-                        return false;  -- Block duplicate
-                    end
-
-                    -- Global TP cooldown: catches boss firing multiple different TPs in
-                    -- quick succession (per-ability blocker has unique keys per move so
-                    -- doesn't help here).
-                    if (now - last_skill_sound_time) < SKILL_GLOBAL_COOLDOWN then
-                        return false;
-                    end
-
-                    monster_ability_blocker[spam_key] = now;
-                    last_skill_sound_time = now;
-
-                    play_sound(resolved_filename, false, DUCK_SKILL, actor_race);
-                    return false;
-                end
-            end
-        end
-    end
-
-    -- BEASTMEN-SPECIFIC DETECTION
-    local is_player_pet = false;
-    if party then
-        for i = 0, 5 do
-            local member_name = party:GetMemberName(i);
-            if member_name and member_name ~= "" then
-                if string.find(clean_text, member_name .. "'s") then
-                    is_player_pet = true;
-                    break;
-                end
-            end
-        end
-    end
-
-    if is_player_pet then
-        return false;
-    end
-
-    for race_name, data in pairs(beast_data) do
-        local race_start, race_end = string.find(clean_text, race_name);
-        if not race_start then
-            for name, race in pairs(beast_name_aliases) do
-                if race == race_name then
-                    race_start, race_end = string.find(clean_text, name, 1, true);
-                    if race_start then break; end
-                end
-            end
-        end
-        if (race_start) then
-
-            -- [FIX]: Check for death messages explicitly (case-insensitive)
-            local clean_lower = string.lower(clean_text);
-            local is_death_msg = string.find(clean_lower, " defeats the ") or string.find(clean_lower, "falls to the ground");
-
-            if (DEBUG_AGGRO and is_death_msg) then
-                print(chat.header('BeastVoice'):append(chat.message('DEATH MSG found, race=' .. race_name .. ', text=' .. string.sub(clean_text, 1, 60))));
-            end
-
-            -- [FIX]: For death messages, verify party member OR THEIR PET is the killer
-            if (is_death_msg) then
-                local defeats_pos = string.find(clean_lower, " defeats the ");
-                if (defeats_pos) then
-                    -- "PlayerName defeats the Goblin" or "SaberSiravarde defeats the Goblin"
-                    -- Also handle SimpleLOG: "[SaberSiravarde] Defeats the Goblin"
-                    local killer_name = string.sub(clean_text, 1, defeats_pos - 1);
-
-                    -- Strip SimpleLOG brackets if present: "[Name]" -> "Name"
-                    local bracket_name = string.match(killer_name, "^%[(.-)%]");
-                    if bracket_name then
-                        killer_name = bracket_name;
-                    end
-
-                    -- Trim whitespace
-                    killer_name = string.match(killer_name, "^%s*(.-)%s*$") or killer_name;
-
-                    -- Skip if killer name is empty or too short
-                    if (not killer_name or #killer_name < 2) then
-                        goto continue_race_loop;
-                    end
-
-                    local valid_kill = false;
-
-                    -- Check 1: Is killer a party member?
-                    if party then
-                        for i = 0, 5 do
-                            local member_name = party:GetMemberName(i);
-                            if member_name and member_name ~= "" then
-                                if string.find(killer_name, member_name, 1, true) then
-                                    valid_kill = true;
-                                    break;
-                                end
-                                -- Check possessive pet: "Eldorin's Carbuncle"
-                                if string.find(killer_name, member_name .. "'s", 1, true) then
-                                    valid_kill = true;
-                                    break;
-                                end
-                            end
-                        end
-                    end
-
-                    -- Check 2: Is player in combat? (pet fighting for them)
-                    if (not valid_kill) then
-                        local player_ent = GetPlayerEntity();
-                        if (player_ent and player_ent.Status == 1) then
-                            valid_kill = true;
-                        end
-                    end
-
-                    -- Check 3: Were we engaged with this race?
-                    if (not valid_kill and is_engaged_with_race(race_name)) then
-                        valid_kill = true;
-                    end
-
-                    -- Check 4: Is killer NOT a beastman? (then it's probably friendly - BST pet, etc)
-                    if (not valid_kill) then
-                        local killer_is_beastman = false;
-                        local killer_lower = string.lower(killer_name);
-                        for _, bm in ipairs(beastman_patterns) do
-                            if string.find(killer_lower, string.lower(bm.pattern)) then
-                                killer_is_beastman = true;
-                                break;
-                            end
-                        end
-                        if (not killer_is_beastman) then
-                            -- Killer isn't a beastman = friendly kill (pet, adventurer, NPC, etc)
-                            valid_kill = true;
-                            if (DEBUG_AGGRO) then
-                                print(chat.header('BeastVoice'):append(chat.message('DEATH: Killer "' .. killer_name .. '" is not a beastman, treating as friendly')));
-                            end
-                        end
-                    end
-
-                    -- STRICT: Only play death if valid kill
-                    if (not valid_kill) then
-                        if (DEBUG_AGGRO) then
-                            print(chat.header('BeastVoice'):append(chat.warning('DEATH SKIP: ' .. race_name .. ' - not valid kill. Killer: ' .. tostring(killer_name))));
-                        end
-                        goto continue_race_loop;
-                    else
-                        if (DEBUG_AGGRO) then
-                            print(chat.header('BeastVoice'):append(chat.success('DEATH VALID: ' .. race_name .. ' - Killer: ' .. tostring(killer_name))));
-                        end
-                    end
-                elseif (string.find(clean_lower, "falls to the ground")) then
-                    -- "falls to the ground" has no killer name - only play if we were engaged
-                    if (not is_engaged_with_race(race_name)) then
-                        goto continue_race_loop;
-                    end
-                end
-            else
-                -- [FIX]: Only enforce "engaged" check if it is NOT a death message.
-                if (not is_engaged_with_race(race_name)) then
-                    goto continue_race_loop;
-                end
-            end
-
-            local after_race = race_end + 1;
-            if after_race <= #clean_text then
-                local next_chars = string.sub(clean_text, after_race, after_race + 1);
-                if next_chars == "'s" or next_chars == "s" then
-                    goto continue_race_loop;
-                end
-            end
-
-            -- TP ABILITY Logic (traditional only - SimpleLog handles via bracket parser)
-            if not use_simplelog then
-            local ability_name = string.match(clean_text, "readies (.-)%.")
-                              or string.match(clean_text, "readies (.-)$");
-
-            if (ability_name) then
-                local on_start = string.find(ability_name, " on ");
-                if (on_start) then ability_name = string.sub(ability_name, 1, on_start - 1); end
-
-                local comma_start = string.find(ability_name, ",");
-                if (comma_start) then ability_name = string.sub(ability_name, 1, comma_start - 1); end
-
-                ability_name = string.match(ability_name, "^%s*(.-)%s*$");
-
-                local specific_sound = data['skills'][ability_name];
-
-                -- DEBUG: Log traditional TP skill lookups
-                if (DEBUG_AGGRO) then
-                    local found = specific_sound and "FOUND" or "NOT FOUND";
-                    print(chat.header('BeastVoice'):append(chat.message('TRAD SKILL: "' .. ability_name .. '" for ' .. race_name .. ' -> ' .. found)));
-                end
-
-                if (specific_sound) then
-                    -- Cross-format dedup: SimpleLog may have already played this
-                    local clean_enemy = string.lower(race_name):gsub("[^%w]", "");
-                    local clean_action = string.lower(ability_name):gsub("%s+", ""):gsub("[^%w]", "");
-                    local spam_key = clean_enemy .. "_" .. clean_action;
-                    local now = os.clock();
-
-                    if (now - (monster_ability_blocker[spam_key] or 0)) < 3.0 then
-                        return false;  -- Already played via SimpleLog
-                    end
-
-                    if (should_play_combat('skills', race_name)) then
-                        monster_ability_blocker[spam_key] = now;
-                        local resolved = resolve_skill_sound(specific_sound, race_name, ability_name);
-                        if resolved then
-                            play_sound(resolved, false, DUCK_SKILL);
-                        end
-                        return false;
-                    end
-                end
-            end
-
-            -- SONG/MAGIC Logic
-            local spell_name = string.match(clean_text, "starts casting (.-)%.")
-                            or string.match(clean_text, "starts casting (.-)$");
-
-            if (spell_name) then
-                local on_start = string.find(spell_name, " on ");
-                if (on_start) then spell_name = string.sub(spell_name, 1, on_start - 1); end
-
-                spell_name = string.match(spell_name, "^%s*(.-)%s*$");
-
-                local specific_sound = lookup_beast_skill(race_name, spell_name);
-                if (specific_sound) then
-                    -- Cross-format dedup (8s for spells with cast times)
-                    local clean_enemy = string.lower(race_name):gsub("[^%w]", "");
-                    local clean_spell = string.lower(spell_name):gsub("%s+", ""):gsub("[^%w]", "");
-                    local spam_key = clean_enemy .. "_" .. clean_spell;
-                    local now = os.clock();
-
-                    if (now - (monster_ability_blocker[spam_key] or 0)) < 8.0 then
-                        return false;
-                    end
-
-                    if (should_play_combat('skills', race_name)) then
-                        monster_ability_blocker[spam_key] = now;
-                        local resolved = resolve_skill_sound(specific_sound, race_name, spell_name);
-                        if resolved then
-                            play_sound(resolved, false, DUCK_SKILL);
-                        end
-                        return false;
-                    end
-                end
-            end
-
-            end -- if not use_simplelog (TP ability / song traditional detection)
-
-            -- DEATH (case-insensitive)
-            local death_start = string.find(string.lower(clean_text), " defeats the ");
-            if (death_start) then
-                if (race_start > death_start and should_play_combat('death', race_name)) then
-                    if (DEBUG_AGGRO) then
-                        print(chat.header('BeastVoice'):append(chat.success('DEATH: ' .. race_name .. ' - playing sound')));
-                    end
-                    play_sound(get_next_sound(race_name, 'death'), false, DUCK_DEATH);
-                    return false;
-                elseif (DEBUG_AGGRO) then
-                    print(chat.header('BeastVoice'):append(chat.warning('DEATH: ' .. race_name .. ' - race_start=' .. tostring(race_start) .. ' death_start=' .. tostring(death_start))));
-                end
-            end
-            if (string.find(string.lower(clean_text), "falls to the ground") and should_play_combat('death', race_name)) then
-                if (DEBUG_AGGRO) then
-                    print(chat.header('BeastVoice'):append(chat.success('DEATH (falls): ' .. race_name)));
-                end
-                play_sound(get_next_sound(race_name, 'death'), false, DUCK_DEATH);
-                return false;
-            end
-
-            if (string.find(clean_text, "casting") or string.find(clean_text, "casts")
-                or string.find(clean_text, "readies") or string.find(clean_text, "uses")) then
-                return false;
-            end
-
-            -- ATTACK / OUCH - Must verify party involvement
-            local hit_start = string.find(clean_text, " hits ");
-            if (hit_start) then
-                -- Check if party member (or their pet) is involved
-                local party_involved = false;
-                local attacker_part = string.sub(clean_text, 1, hit_start - 1);
-                local target_part = string.sub(clean_text, hit_start + 6);  -- after " hits "
-
-                if party then
-                    for i = 0, 5 do
-                        local member_name = party:GetMemberName(i);
-                        if member_name and member_name ~= "" then
-                            -- Check if party member is attacker OR target
-                            if string.find(attacker_part, member_name, 1, true) then
-                                party_involved = true;
-                                break;
-                            end
-                            if string.find(target_part, member_name, 1, true) then
-                                party_involved = true;
-                                break;
-                            end
-                            -- Also check for party member's pet: "Elodrin's Carbuncle"
-                            if string.find(attacker_part, member_name .. "'s", 1, true) then
-                                party_involved = true;
-                                break;
-                            end
-                        end
-                    end
-                end
-
-                if party_involved then
-                    if (race_start < hit_start and should_play_combat('attack', race_name)) then
-                        -- Beastman attacking party member
-                        play_sound(get_next_sound(race_name, 'attack'), false, DUCK_COMBAT);
-                    elseif (race_start > hit_start and should_play_combat('ouch', race_name)) then
-                        -- Party member hitting beastman
-                        play_sound(get_next_sound(race_name, 'ouch'), false, DUCK_COMBAT);
-                    end
-                end
-                return false;
-            end
-
-            local takes_start = string.find(clean_text, " takes ");
-            if (takes_start and string.find(clean_text, "damage")) then
-                -- Check if damage is from a pet ability: "X takes N damage from PetName's Ability"
-                -- If "from" clause exists, verify the source is a party member or beastman.
-                -- If neither, it's a pet/NPC hit — skip to avoid wyvern/BST pet triggering ouch.
-                local from_pos = string.find(clean_text, " from ", takes_start);
-                if (from_pos) then
-                    local from_part = string.sub(clean_text, from_pos + 6);
-
-                    local from_is_valid = false;
-
-                    -- Check if source is a party member
-                    if party then
-                        for i = 0, 5 do
-                            local member_name = party:GetMemberName(i);
-                            if member_name and member_name ~= "" and string.find(from_part, member_name, 1, true) then
-                                from_is_valid = true;
-                                break;
-                            end
-                        end
-                    end
-
-                    -- Check if source is a beastman (beastman-on-beastman is fine to track)
-                    if (not from_is_valid) then
-                        for _, bm in ipairs(beastman_patterns) do
-                            if string.find(from_part, bm.pattern) then
-                                from_is_valid = true;
-                                break;
-                            end
-                        end
-                    end
-
-                    -- Source is neither party member nor beastman = pet/NPC, skip
-                    if (not from_is_valid) then
-                        if (DEBUG_AGGRO) then
-                            print(chat.header('BeastVoice'):append(chat.warning('OUCH SKIP: damage from pet/NPC source: ' .. string.sub(from_part, 1, 40))));
-                        end
-                        goto continue_race_loop;
-                    end
-                end
-
-                if (race_start < takes_start and should_play_combat('ouch', race_name) and is_engaged_with_race(race_name)) then
-                    play_sound(get_next_sound(race_name, 'ouch'), false, DUCK_COMBAT);
-                end
-                return false;
-            end
-        end
-
-        ::continue_race_loop::
-    end
-    return false;
-end);
+end
 
 -- Zone-out must suspend scanning until zone-in and stable player identity.
 ashita.events.register('packet_in', 'beastvoice_packet', function(e)
     if e.id == 0x00B then
         BeginAggroTransition('departing');
+        return false;
     elseif e.id == 0x00A then
         BeginAggroTransition('arriving');
+        return false;
     end
+    if e.id ~= 0x028 and e.id ~= 0x029 then return false; end
+    if not bt_settings.enabled or aggro_transition.phase ~= 'active' then return false; end
+    if IsTonberryExclusiveActive() then return false; end
+    local ok, err = pcall(function()
+        if e.id == 0x029 then
+            HandleDefeat(e);
+            return;
+        end
+        local packet = parse_action(e.data_raw);
+        local party = party_ids();
+        if packet.category == CAT_SKILL_START then
+            HandleSkillStart(packet, party);
+        elseif packet.category == CAT_MAGIC_START then
+            HandleMagicStart(packet, party);
+        elseif packet.category == CAT_MOBSKILL_END then
+            HandleSkillFinish(packet);
+            HandleCombat(packet, party);
+        else
+            HandleCombat(packet, party);
+        end
+    end);
+    if not ok then debug_line('packet error: ' .. tostring(err)); end
     return false;
 end);
 
