@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.3.0 — 2026-12-10
+## 1.3.0-vanacore — 2026-12-10
+
+Separate edition for VanaCore and Japanese clients, on the `vanacore` branch. The standard release on `main` is unchanged.
 
 Shomachan's report of problems on CatsEyeXI (VanaCore) with a Japanese client led to this release.
 

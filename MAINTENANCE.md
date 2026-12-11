@@ -15,7 +15,9 @@ Audio state as of 2026-10-19: the installed library contains 408 WAVs, with 373 
 
 README now directs addon installation to the named GitHub Release ZIP and identifies Nexus as optional audio only. Screenshots supplied by the author are in docs/screenshots. Preserve this separation for future releases. See COMPLIANCE.md for current evidence, verification limits and outstanding external-site work. Runtime source is unchanged.
 
-## Version 1.3.0 (2026-12-10)
+## Version 1.3.0-vanacore (2026-12-10)
+
+This edition lives on the `vanacore` branch and is released with `-vanacore` tags, never as the latest release. `main` keeps the approved standard build.
 
 Detection moved from English chat text to packets so Japanese clients work. `text_in` and the SimpleLog/Traditional parsers are removed. Action packet 0x028 drives TP moves (category 7, start mark 0x6163 in the low 16 bits of the param), Implosion (category 11), spells (category 8), attack (melee messages 1 and 67) and ouch (damage messages). Battle message 0x029 messages 6 and 20 drive deaths. Bit layout follows Ashita's tTimers parser; message and category numbers follow LandSandBoat's `msg_basic.h` and `category.h`.
 

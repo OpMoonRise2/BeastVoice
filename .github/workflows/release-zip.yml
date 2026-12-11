@@ -1,7 +1,7 @@
 name: Release ZIP
 
 # Checks the Lua syntax on every pull request. Publishing a GitHub release
-# (tag like v1.3.0) builds BeastVoice-<version>-addon.zip and attaches it.
+# (tag like v1.3.0-vanacore) builds BeastVoice-<version>-addon.zip and attaches it.
 # The ZIP holds code and docs only; recordings stay in the Nexus sound pack.
 
 on:
@@ -30,6 +30,9 @@ jobs:
         run: |
           tag="${{ github.event.release.tag_name }}"
           code=$(grep -oP "addon\.version\s*=\s*'\K[^']+" beastvoice.lua)
+          # This branch is the VanaCore / Japanese client edition. It must never
+          # attach to the approved standard releases.
+          case "$tag" in *-vanacore) ;; *) echo "Tag $tag is not a -vanacore tag"; exit 1;; esac
           if [ "${tag#v}" != "$code" ]; then
             echo "Tag $tag does not match addon.version $code"; exit 1
           fi

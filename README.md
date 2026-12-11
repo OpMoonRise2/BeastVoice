@@ -1,8 +1,10 @@
-# BeastVoice 1.3
+# BeastVoice 1.3.0-vanacore (VanaCore / Japanese client edition)
 
-Creature combat voices for Ashita v4. Runtime version: 1.3.0.
+Creature combat voices for Ashita v4. Runtime version: 1.3.0-vanacore.
 
-## New in 1.3.0
+This is a separate edition for VanaCore and Japanese clients, kept on the `vanacore` branch. It does not replace the standard BeastVoice release. For the standard version, use the [latest release](https://github.com/OpMoonRise2/BeastVoice/releases/latest) and the `main` branch.
+
+## New in this edition (1.3.0-vanacore)
 
 Thanks to Shomachan for the report that led to this release.
 
@@ -14,7 +16,7 @@ Thanks to Shomachan for the report that led to this release.
 
 ## Download and install the addon
 
-Download **BeastVoice-1.3.0-addon.zip** from [GitHub Releases](https://github.com/OpMoonRise2/BeastVoice/releases/latest). GitHub is the addon download and source-review location. The ZIP contains `beastvoice.lua`, `bv_ids.lua` and documentation, without recordings or DAT overlays.
+Download **BeastVoice-1.3.0-vanacore-addon.zip** from the [1.3.0-vanacore release](https://github.com/OpMoonRise2/BeastVoice/releases/tag/v1.3.0-vanacore). GitHub is the addon download and source-review location. The ZIP contains `beastvoice.lua`, `bv_ids.lua` and documentation, without recordings or DAT overlays.
 
 ### Standard Ashita
 

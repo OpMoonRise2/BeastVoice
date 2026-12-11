@@ -1,6 +1,6 @@
 # Publication and verification state
 
-1.3.0 (2026-12-10): runtime logic changed (packet-based recognition, ID table, text size). `bv_ids.lua` holds IDs and name keys derived from LandSandBoat data; it contains no audio. Verified by syntax checks and mocked tests only until the in-client test is done.
+1.3.0-vanacore (2026-12-10, `vanacore` branch, separate from the approved `main` release): runtime logic changed (packet-based recognition, ID table, text size). `bv_ids.lua` holds IDs and name keys derived from LandSandBoat data; it contains no audio. Verified by syntax checks and mocked tests only until the in-client test is done.
 
 Updated 2026-11-01. Maintainer: MoonRise (Eldorin).
 

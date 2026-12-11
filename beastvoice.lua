@@ -1,6 +1,6 @@
 addon.name      = 'BeastVoice';
 addon.author    = 'MoonRise (Eldorin)';
-addon.version   = '1.3.0';
+addon.version   = '1.3.0-vanacore';
 addon.desc      = 'Full Active Voice Mod for Beastmen and other Monsters /bv for gui';
 addon.link      = '';
 
