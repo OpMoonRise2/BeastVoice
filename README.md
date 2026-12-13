@@ -2,6 +2,16 @@
 
 Creature combat voices for Ashita v4. Runtime version: 1.2.0.
 
+## Editions
+
+This branch is the **VanaCore (CatsEyeXI)** edition. Download the addon ZIP from [Releases](https://github.com/OpMoonRise2/BeastVoice/releases), not the source code archive.
+
+| Edition | Branch | Install into |
+| --- | --- | --- |
+| Ashita v4 | [`main`](https://github.com/OpMoonRise2/BeastVoice/tree/main) | `<Ashita>\addons\beastvoice\` |
+| VanaCore (CatsEyeXI) | [`vanacore`](https://github.com/OpMoonRise2/BeastVoice/tree/vanacore) | `<VanaCore>\addons\ashita\beastvoice\` |
+| Windower 4 | [`windower4`](https://github.com/OpMoonRise2/BeastVoice/tree/windower4) | `<Windower>\addons\beastvoice\` |
+
 ## Download and install the addon
 
 Download **BeastVoice-1.2.0-addon.zip** from [GitHub Releases](https://github.com/OpMoonRise2/BeastVoice/releases/latest). GitHub is the addon download and source-review location. This installation ZIP contains the Lua addon and documentation, without recordings or DAT overlays.
