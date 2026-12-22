@@ -96,3 +96,7 @@ The complete Nexus package now contains 408 WAV recordings. Of these, 373 were a
 Four Shadow Lord recordings contained consecutive samples at the digital limit: attack 7, attack 9, ouch 3 and Thundaga. Their playback levels were reduced; pre-existing clipping distortion is not restored. The optional bomb overlay is unchanged.
 
 `AUDIO-MANIFEST.json` records every packaged WAV hash, format, applied gain and measured sample peak. All WAV payloads were fully read and the normalized files verified against the installed addon. This refresh does not change runtime version 1.2.0. No new listening, live combat, LUFS or true-peak tests were performed.
+
+## License
+
+The addon code is under the MIT License. See LICENSE. The license does not cover voice recordings, DAT files or game audio. This replaces earlier notes in this repository that said no license was granted for the code.
